@@ -167,7 +167,6 @@ def kurum_matrisi_olustur(alt_k: pd.DataFrame, sirali_tarihler: list[str]) -> pd
     matris = matris.rename(columns=tarih_basliklari).reset_index()
     matris = matris.rename(columns={"Istem Yapan Kurum": "Kurum / Birim Adı"})
 
-    # En alta Genel Toplam satırı ekle
     toplam_satiri = {"Kurum / Birim Adı": "GENEL TOPLAM"}
     for col in matris.columns[1:]:
         toplam_satiri[col] = int(matris[col].sum())
@@ -176,7 +175,101 @@ def kurum_matrisi_olustur(alt_k: pd.DataFrame, sirali_tarihler: list[str]) -> pd
     return matris
 
 
-def sayfayi_bicimlendir(ws):
+def kesinti_analizi_yap(
+    kat_k: pd.DataFrame,
+    is_gunleri: list[str],
+    min_islem: int = 10,
+    ardisik_esik: int = 3,
+    oran_esik: int = 50,
+) -> pd.DataFrame:
+    kolonlar = [
+        "Kurum / Birim Adı",
+        "Toplam İşlem",
+        "Aktif İş Günü",
+        "Sıfır İş Günü",
+        "Sıfır Gün Oranı (%)",
+        "Son Ardışık Kesinti (Gün)",
+        "Son Aktif Tarih",
+        "Uyarı Nedeni",
+    ]
+    if kat_k.empty or not is_gunleri:
+        return pd.DataFrame(columns=kolonlar)
+
+    matris = (
+        kat_k.pivot_table(
+            index="Istem Yapan Kurum",
+            columns="Tarih",
+            values="Aktif_Islem",
+            aggfunc="sum",
+            fill_value=0,
+        )
+        .reindex(columns=is_gunleri, fill_value=0)
+    )
+
+    toplam_is_gunu = len(is_gunleri)
+    toplam = matris.sum(axis=1)
+    sifir_gun = (matris == 0).sum(axis=1)
+    aktif_gun = toplam_is_gunu - sifir_gun
+    sifir_oran = (sifir_gun / toplam_is_gunu * 100).round(1)
+
+    def ardisik_hesapla(row):
+        sayac = 0
+        for val in reversed(row.values):
+            if val == 0:
+                sayac += 1
+            else:
+                break
+        return sayac
+
+    def son_aktif_bul(row):
+        aktif_tarihler = [col for col, val in zip(matris.columns, row.values) if val > 0]
+        if not aktif_tarihler:
+            return "-"
+        return pd.to_datetime(aktif_tarihler[-1]).strftime("%d.%m.%Y")
+
+    ardisik = matris.apply(ardisik_hesapla, axis=1)
+    son_tarih = matris.apply(son_aktif_bul, axis=1)
+
+    analiz_df = pd.DataFrame(
+        {
+            "Kurum / Birim Adı": matris.index,
+            "Toplam İşlem": toplam.values.astype(int),
+            "Aktif İş Günü": aktif_gun.values.astype(int),
+            "Sıfır İş Günü": sifir_gun.values.astype(int),
+            "Sıfır Gün Oranı (%)": sifir_oran.values,
+            "Son Ardışık Kesinti (Gün)": ardisik.values.astype(int),
+            "Son Aktif Tarih": son_tarih.values,
+        }
+    )
+
+    maske = (analiz_df["Toplam İşlem"] >= min_islem) & (
+        (analiz_df["Son Ardışık Kesinti (Gün)"] >= ardisik_esik)
+        | (analiz_df["Sıfır Gün Oranı (%)"] > oran_esik)
+    )
+    riskli = analiz_df[maske].copy()
+
+    if riskli.empty:
+        return pd.DataFrame(columns=kolonlar)
+
+    def neden_etiketi(r):
+        k1 = r["Son Ardışık Kesinti (Gün)"] >= ardisik_esik
+        k2 = r["Sıfır Gün Oranı (%)"] > oran_esik
+        if k1 and k2:
+            return f"Son {r['Son Ardışık Kesinti (Gün)']} iş günü kesinti + %{r['Sıfır Gün Oranı (%)']} sıfır gün"
+        if k1:
+            return f"Son {r['Son Ardışık Kesinti (Gün)']} iş günüdür işlem yok"
+        return f"İş günlerinin %{r['Sıfır Gün Oranı (%)']}'ında işlem yok"
+
+    riskli["Uyarı Nedeni"] = riskli.apply(neden_etiketi, axis=1)
+    riskli = riskli.sort_values(
+        by=["Son Ardışık Kesinti (Gün)", "Toplam İşlem"],
+        ascending=[False, False],
+    ).reset_index(drop=True)
+
+    return riskli[kolonlar]
+
+
+def sayfayi_bicimlendir(ws, matris_modu: bool = True):
     baslik_dolgu = PatternFill(start_color="1B4F72", end_color="1B4F72", fill_type="solid")
     baslik_font = Font(color="FFFFFF", bold=True, size=10)
     toplam_dolgu = PatternFill(start_color="EAEEF2", end_color="EAEEF2", fill_type="solid")
@@ -184,7 +277,6 @@ def sayfayi_bicimlendir(ws):
 
     ws.freeze_panes = "B2"
 
-    # Üst başlık satırı
     for cell in ws[1]:
         cell.fill = baslik_dolgu
         cell.font = baslik_font
@@ -193,36 +285,54 @@ def sayfayi_bicimlendir(ws):
     max_row = ws.max_row
     max_col = ws.max_column
 
-    # Son sütun (Toplam) vurgusu
-    if max_col > 1:
-        for row_idx in range(2, max_row + 1):
-            cell = ws.cell(row=row_idx, column=max_col)
-            cell.font = kalin_font
-            cell.fill = toplam_dolgu
+    if matris_modu:
+        if max_col > 1:
+            for row_idx in range(2, max_row + 1):
+                cell = ws.cell(row=row_idx, column=max_col)
+                cell.font = kalin_font
+                cell.fill = toplam_dolgu
 
-    # En alt satır (GENEL TOPLAM) vurgusu
-    if max_row > 2:
+        if max_row > 2:
+            for col_idx in range(1, max_col + 1):
+                cell = ws.cell(row=max_row, column=col_idx)
+                cell.font = kalin_font
+                cell.fill = toplam_dolgu
+
+        ws.column_dimensions["A"].width = 58
+        for col_idx in range(2, max_col + 1):
+            ws.column_dimensions[get_column_letter(col_idx)].width = 13
+    else:
         for col_idx in range(1, max_col + 1):
-            cell = ws.cell(row=max_row, column=col_idx)
-            cell.font = kalin_font
-            cell.fill = toplam_dolgu
-
-    # Sütun genişlikleri
-    ws.column_dimensions["A"].width = 58
-    for col_idx in range(2, max_col + 1):
-        col_letter = get_column_letter(col_idx)
-        ws.column_dimensions[col_letter].width = 13
+            col_letter = get_column_letter(col_idx)
+            max_len = max(
+                len(str(ws.cell(row=r, column=col_idx).value or ""))
+                for r in range(1, max_row + 1)
+            )
+            ws.column_dimensions[col_letter].width = min(max(max_len + 4, 14), 60)
 
 
-def tek_sekme_excel_olustur(matris_df: pd.DataFrame, sayfa_adi: str) -> bytes:
+def tek_sekme_excel_olustur(
+    matris_df: pd.DataFrame, uyari_df: pd.DataFrame, sayfa_adi: str
+) -> bytes:
     buffer = io.BytesIO()
     with pd.ExcelWriter(buffer, engine="openpyxl") as writer:
-        matris_df.to_excel(writer, sheet_name=sayfa_adi[:31], index=False)
-        sayfayi_bicimlendir(writer.sheets[sayfa_adi[:31]])
+        ana_sayfa = sayfa_adi[:31]
+        matris_df.to_excel(writer, sheet_name=ana_sayfa, index=False)
+        sayfayi_bicimlendir(writer.sheets[ana_sayfa], matris_modu=True)
+
+        uyari_df.to_excel(writer, sheet_name="Kesinti_Uyarilari", index=False)
+        sayfayi_bicimlendir(writer.sheets["Kesinti_Uyarilari"], matris_modu=False)
     return buffer.getvalue()
 
 
-def tum_rapor_excel_olustur(filtre_g: pd.DataFrame, filtre_k: pd.DataFrame) -> bytes:
+def tum_rapor_excel_olustur(
+    filtre_g: pd.DataFrame,
+    filtre_k: pd.DataFrame,
+    is_gunleri: list[str],
+    min_islem: int,
+    ardisik_esik: int,
+    oran_esik: int,
+) -> bytes:
     sirali_tarihler = sorted(filtre_g["Tarih"].unique())
     buffer = io.BytesIO()
 
@@ -232,12 +342,39 @@ def tum_rapor_excel_olustur(filtre_g: pd.DataFrame, filtre_k: pd.DataFrame) -> b
         "Diğer Kurumlar": "Diger_Kurumlar",
     }
 
+    tum_uyarilar = []
+
     with pd.ExcelWriter(buffer, engine="openpyxl") as writer:
         for kat, sayfa_adi in kisa_adlar.items():
             alt_k = filtre_k[filtre_k["Kategori"] == kat]
             matris_df = kurum_matrisi_olustur(alt_k, sirali_tarihler)
             matris_df.to_excel(writer, sheet_name=sayfa_adi, index=False)
-            sayfayi_bicimlendir(writer.sheets[sayfa_adi])
+            sayfayi_bicimlendir(writer.sheets[sayfa_adi], matris_modu=True)
+
+            u_df = kesinti_analizi_yap(alt_k, is_gunleri, min_islem, ardisik_esik, oran_esik)
+            if not u_df.empty:
+                u_df.insert(0, "Kurum Grubu", kat)
+                tum_uyarilar.append(u_df)
+
+        if tum_uyarilar:
+            birlesik_uyari = pd.concat(tum_uyarilar, ignore_index=True)
+        else:
+            birlesik_uyari = pd.DataFrame(
+                columns=[
+                    "Kurum Grubu",
+                    "Kurum / Birim Adı",
+                    "Toplam İşlem",
+                    "Aktif İş Günü",
+                    "Sıfır İş Günü",
+                    "Sıfır Gün Oranı (%)",
+                    "Son Ardışık Kesinti (Gün)",
+                    "Son Aktif Tarih",
+                    "Uyarı Nedeni",
+                ]
+            )
+
+        birlesik_uyari.to_excel(writer, sheet_name="Kesinti_Uyarilari", index=False)
+        sayfayi_bicimlendir(writer.sheets["Kesinti_Uyarilari"], matris_modu=False)
 
     return buffer.getvalue()
 
@@ -246,6 +383,10 @@ def kategori_raporu_ciz(
     kategori_adi: str,
     filtre_g: pd.DataFrame,
     filtre_k: pd.DataFrame,
+    is_gunleri: list[str],
+    min_islem: int,
+    ardisik_esik: int,
+    oran_esik: int,
     renk: str,
 ):
     kat_g = filtre_g[filtre_g["Kategori"] == kategori_adi].copy().sort_values("Tarih")
@@ -282,7 +423,35 @@ def kategori_raporu_ciz(
     c4.metric("İşlem Yapan Birim / Kurum", f"{aktif_kurum_sayisi:,}".replace(",", "."))
 
     if toplam_iptal > 0:
-        st.caption(f"Seçili aralıkta bu grupta {toplam_iptal} adet iptal edilmiş kayıt aktif toplama dahil edilmemiştir.")
+        st.caption(
+            f"Seçili aralıkta bu grupta {toplam_iptal} adet iptal edilmiş kayıt aktif toplama dahil edilmemiştir."
+        )
+
+    # --- KESİNTİ / SIFIR İŞLEM UYARI KUTUSU ---
+    uyari_df = kesinti_analizi_yap(kat_k, is_gunleri, min_islem, ardisik_esik, oran_esik)
+
+    if not is_gunleri:
+        st.info("Seçili tarih aralığında iş günü (Pazartesi–Cuma) bulunmadığından kesinti analizi hesaplanmadı.")
+    elif not uyari_df.empty:
+        ardisik_sayisi = int((uyari_df["Son Ardışık Kesinti (Gün)"] >= ardisik_esik).sum())
+        one_cikanlar = ", ".join(uyari_df["Kurum / Birim Adı"].head(3).tolist())
+
+        st.warning(
+            f"**Kesinti ve Pasif Gün Uyarısı ({len(is_gunleri)} iş günü baz alındı):** "
+            f"Toplam en az {min_islem} işlem hacmine sahip **{len(uyari_df)} birim** risk kriterine takıldı "
+            f"({ardisik_sayisi} birimde son {ardisik_esik}+ iş günüdür kesinti mevcut). "
+            f"**Öncelikli birimler:** {one_cikanlar}"
+        )
+        with st.expander(
+            f"Kesinti / Sıfır İşlem Uyarı Listesini Görüntüle ({len(uyari_df)} Birim)",
+            expanded=(len(uyari_df) <= 15),
+        ):
+            st.dataframe(uyari_df, use_container_width=True, hide_index=True, height=300)
+    else:
+        st.success(
+            f"Seçili kriterlere göre (en az {min_islem} işlem, {ardisik_esik}+ iş günü kesinti veya "
+            f"%{oran_esik} üzeri sıfır gün) uyarı veren birim bulunmuyor."
+        )
 
     # Günlük Sütun Grafiği
     fig = px.bar(
@@ -304,7 +473,7 @@ def kategori_raporu_ciz(
     )
     st.plotly_chart(fig, use_container_width=True)
 
-    # Kurum x Gün Matris Tablosu (Ekranda ve Excel'de birebir aynı yapı)
+    # Kurum x Gün Matris Tablosu
     matris_df = kurum_matrisi_olustur(kat_k, sirali_tarihler)
 
     st.subheader("Kurum Bazlı Günlük İşlem Tablosu")
@@ -316,8 +485,8 @@ def kategori_raporu_ciz(
     kisa_baslik = normalize_tr(kategori_adi).replace(" ", "_")
     dosya_adi = f"{kisa_baslik}_Rapor.xlsx"
     st.download_button(
-        label="Bu Sekmenin Raporunu Excel İndir (.xlsx)",
-        data=tek_sekme_excel_olustur(matris_df, kisa_baslik),
+        label="Bu Sekmenin Raporunu ve Uyarı Listesini Excel İndir (.xlsx)",
+        data=tek_sekme_excel_olustur(matris_df, uyari_df, kisa_baslik),
         file_name=dosya_adi,
         mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         key=f"dl_{dosya_adi}",
@@ -362,6 +531,41 @@ else:
         st.write("")
         toplu_indir_alani = st.empty()
 
+    # Kesinti Eşik Ayarları Çubuğu
+    with st.expander("Kesinti / Sıfır İşlem Uyarı Eşik Ayarları", expanded=False):
+        e1, e2, e3, e4 = st.columns([1, 1, 1, 1.3])
+        with e1:
+            min_islem_esik = st.number_input(
+                "Minimum Toplam İşlem Hacmi",
+                min_value=1,
+                max_value=500,
+                value=10,
+                step=5,
+            )
+        with e2:
+            ardisik_gun_esik = st.number_input(
+                "Son Ardışık Sıfır İş Günü",
+                min_value=1,
+                max_value=15,
+                value=3,
+                step=1,
+            )
+        with e3:
+            sifir_oran_esik = st.number_input(
+                "Sıfır İş Günü Oranı Eşiği (%)",
+                min_value=10,
+                max_value=95,
+                value=50,
+                step=5,
+            )
+        with e4:
+            st.write("")
+            st.write("")
+            son_gun_haric = st.checkbox(
+                "Son günü kesinti hesabına katma (kısmi gün için)",
+                value=False,
+            )
+
     filtre_g = gunluk_veri.copy()
     filtre_k = kurum_veri.copy()
 
@@ -375,10 +579,24 @@ else:
         filtre_g = filtre_g[filtre_g["Hafta_Gunu_No"] < 5]
         filtre_k = filtre_k[filtre_k["Hafta_Gunu_No"] < 5]
 
+    # Kesinti analizi için iş günleri listesi
+    analiz_is_gunleri = [
+        t for t in sorted(filtre_g["Tarih"].unique()) if pd.to_datetime(t).weekday() < 5
+    ]
+    if son_gun_haric and len(analiz_is_gunleri) > 1:
+        analiz_is_gunleri = analiz_is_gunleri[:-1]
+
     with toplu_indir_alani:
         st.download_button(
             label="Tüm Raporları Tek Excel İndir (.xlsx)",
-            data=tum_rapor_excel_olustur(filtre_g, filtre_k),
+            data=tum_rapor_excel_olustur(
+                filtre_g,
+                filtre_k,
+                analiz_is_gunleri,
+                int(min_islem_esik),
+                int(ardisik_gun_esik),
+                int(sifir_oran_esik),
+            ),
             file_name="Tum_Birimler_Gunluk_Rapor.xlsx",
             mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
             use_container_width=True,
@@ -400,6 +618,10 @@ else:
             "Aile Hekimliği Birimleri",
             filtre_g,
             filtre_k,
+            analiz_is_gunleri,
+            int(min_islem_esik),
+            int(ardisik_gun_esik),
+            int(sifir_oran_esik),
             renk="#1B4F72",
         )
 
@@ -408,6 +630,10 @@ else:
             "Göçmen Sağlığı ve Yabancı Uyruklular",
             filtre_g,
             filtre_k,
+            analiz_is_gunleri,
+            int(min_islem_esik),
+            int(ardisik_gun_esik),
+            int(sifir_oran_esik),
             renk="#117864",
         )
 
@@ -416,5 +642,9 @@ else:
             "Diğer Kurumlar",
             filtre_g,
             filtre_k,
+            analiz_is_gunleri,
+            int(min_islem_esik),
+            int(ardisik_gun_esik),
+            int(sifir_oran_esik),
             renk="#2874A6",
         )

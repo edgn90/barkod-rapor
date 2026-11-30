@@ -2,6 +2,8 @@ import io
 import streamlit as st
 import pandas as pd
 import plotly.express as px
+from openpyxl.styles import Font, PatternFill, Alignment
+from openpyxl.utils import get_column_letter
 
 st.set_page_config(
     page_title="Günlük İşlem Raporlama Paneli",
@@ -142,51 +144,100 @@ def excel_isle(dosya_baytlari: bytes) -> tuple[pd.DataFrame, pd.DataFrame]:
     return gunluk_ozet, kurum_detay
 
 
-def tek_sekme_excel_olustur(df_gunluk: pd.DataFrame, df_kurum: pd.DataFrame) -> bytes:
+def kurum_matrisi_olustur(alt_k: pd.DataFrame, sirali_tarihler: list[str]) -> pd.DataFrame:
+    tarih_basliklari = {t: pd.to_datetime(t).strftime("%d.%m.%Y") for t in sirali_tarihler}
+    gun_sutunlari = [tarih_basliklari[t] for t in sirali_tarihler]
+
+    if alt_k.empty:
+        return pd.DataFrame(columns=["Kurum / Birim Adı"] + gun_sutunlari + ["Toplam"])
+
+    matris = (
+        alt_k.pivot_table(
+            index="Istem Yapan Kurum",
+            columns="Tarih",
+            values="Aktif_Islem",
+            aggfunc="sum",
+            fill_value=0,
+        )
+        .reindex(columns=sirali_tarihler, fill_value=0)
+    )
+    matris["Toplam"] = matris.sum(axis=1)
+    matris = matris.sort_values(by=["Toplam", "Istem Yapan Kurum"], ascending=[False, True])
+
+    matris = matris.rename(columns=tarih_basliklari).reset_index()
+    matris = matris.rename(columns={"Istem Yapan Kurum": "Kurum / Birim Adı"})
+
+    # En alta Genel Toplam satırı ekle
+    toplam_satiri = {"Kurum / Birim Adı": "GENEL TOPLAM"}
+    for col in matris.columns[1:]:
+        toplam_satiri[col] = int(matris[col].sum())
+    matris = pd.concat([matris, pd.DataFrame([toplam_satiri])], ignore_index=True)
+
+    return matris
+
+
+def sayfayi_bicimlendir(ws):
+    baslik_dolgu = PatternFill(start_color="1B4F72", end_color="1B4F72", fill_type="solid")
+    baslik_font = Font(color="FFFFFF", bold=True, size=10)
+    toplam_dolgu = PatternFill(start_color="EAEEF2", end_color="EAEEF2", fill_type="solid")
+    kalin_font = Font(bold=True, size=10)
+
+    ws.freeze_panes = "B2"
+
+    # Üst başlık satırı
+    for cell in ws[1]:
+        cell.fill = baslik_dolgu
+        cell.font = baslik_font
+        cell.alignment = Alignment(horizontal="center", vertical="center")
+
+    max_row = ws.max_row
+    max_col = ws.max_column
+
+    # Son sütun (Toplam) vurgusu
+    if max_col > 1:
+        for row_idx in range(2, max_row + 1):
+            cell = ws.cell(row=row_idx, column=max_col)
+            cell.font = kalin_font
+            cell.fill = toplam_dolgu
+
+    # En alt satır (GENEL TOPLAM) vurgusu
+    if max_row > 2:
+        for col_idx in range(1, max_col + 1):
+            cell = ws.cell(row=max_row, column=col_idx)
+            cell.font = kalin_font
+            cell.fill = toplam_dolgu
+
+    # Sütun genişlikleri
+    ws.column_dimensions["A"].width = 58
+    for col_idx in range(2, max_col + 1):
+        col_letter = get_column_letter(col_idx)
+        ws.column_dimensions[col_letter].width = 13
+
+
+def tek_sekme_excel_olustur(matris_df: pd.DataFrame, sayfa_adi: str) -> bytes:
     buffer = io.BytesIO()
     with pd.ExcelWriter(buffer, engine="openpyxl") as writer:
-        df_gunluk.to_excel(writer, sheet_name="Gunluk_Ozet", index=False)
-        df_kurum.to_excel(writer, sheet_name="Birim_Kurum_Detay", index=False)
+        matris_df.to_excel(writer, sheet_name=sayfa_adi[:31], index=False)
+        sayfayi_bicimlendir(writer.sheets[sayfa_adi[:31]])
     return buffer.getvalue()
 
 
 def tum_rapor_excel_olustur(filtre_g: pd.DataFrame, filtre_k: pd.DataFrame) -> bytes:
+    sirali_tarihler = sorted(filtre_g["Tarih"].unique())
     buffer = io.BytesIO()
-    with pd.ExcelWriter(buffer, engine="openpyxl") as writer:
-        # Genel özet pivot tablosu
-        genel_pivot = (
-            filtre_g.pivot(index=["Tarih", "Gun"], columns="Kategori", values="Aktif_Islem")
-            .reindex(columns=KATEGORILER, fill_value=0)
-            .reset_index()
-        )
-        genel_pivot["Toplam_Aktif"] = genel_pivot[KATEGORILER].sum(axis=1)
-        genel_pivot.to_excel(writer, sheet_name="Genel_Gunluk_Ozet", index=False)
 
-        kisa_adlar = {
-            "Aile Hekimliği Birimleri": "AHB_Detay",
-            "Göçmen Sağlığı ve Yabancı Uyruklular": "Gocmen_Yabanci_Detay",
-            "Diğer Kurumlar": "Diger_Kurumlar_Detay",
-        }
+    kisa_adlar = {
+        "Aile Hekimliği Birimleri": "Aile_Hekimligi_Birimleri",
+        "Göçmen Sağlığı ve Yabancı Uyruklular": "Gocmen_ve_Yabanci",
+        "Diğer Kurumlar": "Diger_Kurumlar",
+    }
+
+    with pd.ExcelWriter(buffer, engine="openpyxl") as writer:
         for kat, sayfa_adi in kisa_adlar.items():
             alt_k = filtre_k[filtre_k["Kategori"] == kat]
-            if alt_k.empty:
-                pd.DataFrame(columns=["Kurum / Birim Adı", "Toplam İşlem", "İşlem Yapılan Gün"]).to_excel(
-                    writer, sheet_name=sayfa_adi, index=False
-                )
-            else:
-                ozet_k = (
-                    alt_k.groupby("Istem Yapan Kurum", as_index=False)
-                    .agg(Toplam_Islem=("Aktif_Islem", "sum"), Aktif_Gun=("Tarih", "nunique"))
-                    .sort_values("Toplam_Islem", ascending=False)
-                    .rename(
-                        columns={
-                            "Istem Yapan Kurum": "Kurum / Birim Adı",
-                            "Toplam_Islem": "Toplam İşlem",
-                            "Aktif_Gun": "İşlem Yapılan Gün",
-                        }
-                    )
-                )
-                ozet_k.to_excel(writer, sheet_name=sayfa_adi, index=False)
+            matris_df = kurum_matrisi_olustur(alt_k, sirali_tarihler)
+            matris_df.to_excel(writer, sheet_name=sayfa_adi, index=False)
+            sayfayi_bicimlendir(writer.sheets[sayfa_adi])
 
     return buffer.getvalue()
 
@@ -199,6 +250,7 @@ def kategori_raporu_ciz(
 ):
     kat_g = filtre_g[filtre_g["Kategori"] == kategori_adi].copy().sort_values("Tarih")
     kat_k = filtre_k[filtre_k["Kategori"] == kategori_adi].copy()
+    sirali_tarihler = sorted(filtre_g["Tarih"].unique())
 
     genel_gunluk = (
         filtre_g.groupby("Tarih")["Aktif_Islem"]
@@ -252,48 +304,20 @@ def kategori_raporu_ciz(
     )
     st.plotly_chart(fig, use_container_width=True)
 
-    # Detay Tabloları
-    sol, sag = st.columns([1.15, 1])
+    # Kurum x Gün Matris Tablosu (Ekranda ve Excel'de birebir aynı yapı)
+    matris_df = kurum_matrisi_olustur(kat_k, sirali_tarihler)
 
-    with sol:
-        st.subheader("Günlük İşlem Dökümü")
-        gosterim_g = kat_g[["Tarih", "Gun", "Aktif_Islem", "Iptal_Islem", "Genel_Pay_%"]].rename(
-            columns={
-                "Gun": "Gün",
-                "Aktif_Islem": "Aktif İşlem",
-                "Iptal_Islem": "İptal",
-                "Genel_Pay_%": "Günlük Pay (%)",
-            }
-        )
-        st.dataframe(gosterim_g, use_container_width=True, hide_index=True, height=380)
+    st.subheader("Kurum Bazlı Günlük İşlem Tablosu")
+    if matris_df.empty:
+        st.info("Seçili kriterlerde bu kategoriye ait kayıt bulunmuyor.")
+    else:
+        st.dataframe(matris_df, use_container_width=True, hide_index=True, height=430)
 
-    with sag:
-        st.subheader("Birim / Kurum Bazlı Sıralama")
-        if kat_k.empty:
-            st.info("Seçili kriterlerde bu kategoriye ait kayıt bulunmuyor.")
-            kurum_ozet = pd.DataFrame(columns=["Kurum / Birim Adı", "Toplam İşlem", "İşlem Yapılan Gün"])
-        else:
-            kurum_ozet = (
-                kat_k.groupby("Istem Yapan Kurum", as_index=False)
-                .agg(
-                    Toplam_Islem=("Aktif_Islem", "sum"),
-                    Aktif_Gun=("Tarih", "nunique"),
-                )
-                .sort_values("Toplam_Islem", ascending=False)
-                .rename(
-                    columns={
-                        "Istem Yapan Kurum": "Kurum / Birim Adı",
-                        "Toplam_Islem": "Toplam İşlem",
-                        "Aktif_Gun": "İşlem Yapılan Gün",
-                    }
-                )
-            )
-        st.dataframe(kurum_ozet, use_container_width=True, hide_index=True, height=380)
-
-    dosya_adi = f"{normalize_tr(kategori_adi).replace(' ', '_')}_Rapor.xlsx"
+    kisa_baslik = normalize_tr(kategori_adi).replace(" ", "_")
+    dosya_adi = f"{kisa_baslik}_Rapor.xlsx"
     st.download_button(
         label="Bu Sekmenin Raporunu Excel İndir (.xlsx)",
-        data=tek_sekme_excel_olustur(gosterim_g, kurum_ozet),
+        data=tek_sekme_excel_olustur(matris_df, kisa_baslik),
         file_name=dosya_adi,
         mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         key=f"dl_{dosya_adi}",

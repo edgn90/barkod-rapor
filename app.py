@@ -6,7 +6,7 @@ from openpyxl.styles import Font, PatternFill, Alignment
 from openpyxl.utils import get_column_letter
 
 st.set_page_config(
-    page_title="Günlük İşlem Raporlama Paneli",
+    page_title="HPV Tarama Paneli",
     layout="wide",
     initial_sidebar_state="collapsed",
 )
@@ -459,7 +459,7 @@ def kategori_raporu_ciz(
         x="Tarih",
         y="Aktif_Islem",
         text="Aktif_Islem",
-        title=f"{kategori_adi} — Günlük İşlem Sayısı",
+        title=f"{kategori_adi} — Günlük HPV Tarama İşlem Sayısı",
         labels={"Tarih": "Tarih", "Aktif_Islem": "Günlük İşlem Sayısı"},
         hover_data={"Gun": True, "Genel_Pay_%": True},
     )
@@ -483,7 +483,7 @@ def kategori_raporu_ciz(
         st.dataframe(matris_df, use_container_width=True, hide_index=True, height=430)
 
     kisa_baslik = normalize_tr(kategori_adi).replace(" ", "_")
-    dosya_adi = f"{kisa_baslik}_Rapor.xlsx"
+    dosya_adi = f"HPV_Tarama_{kisa_baslik}_Rapor.xlsx"
     st.download_button(
         label="Bu Sekmenin Raporunu ve Uyarı Listesini Excel İndir (.xlsx)",
         data=tek_sekme_excel_olustur(matris_df, uyari_df, kisa_baslik),
@@ -494,7 +494,7 @@ def kategori_raporu_ciz(
 
 
 # --- ANA ARAYÜZ ---
-st.title("Günlük İşlem Raporlama Paneli")
+st.title("HPV Tarama Paneli")
 
 yuklenen_dosya = st.file_uploader(
     "BarkodList Excel dosyasını yükleyin (.xlsx)",
@@ -597,7 +597,7 @@ else:
                 int(ardisik_gun_esik),
                 int(sifir_oran_esik),
             ),
-            file_name="Tum_Birimler_Gunluk_Rapor.xlsx",
+            file_name="HPV_Tarama_Tum_Birimler_Rapor.xlsx",
             mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
             use_container_width=True,
         )

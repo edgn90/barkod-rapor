@@ -1,9 +1,20 @@
 import io
+import os
+from datetime import datetime
 import streamlit as st
 import pandas as pd
 import plotly.express as px
+import matplotlib
 from openpyxl.styles import Font, PatternFill, Alignment
 from openpyxl.utils import get_column_letter
+from reportlab.lib import colors
+from reportlab.lib.pagesizes import A4, landscape
+from reportlab.lib.units import mm
+from reportlab.pdfbase import pdfmetrics
+from reportlab.pdfbase.ttfonts import TTFont
+from reportlab.platypus import SimpleDocTemplate, Table, TableStyle, Paragraph, Spacer
+from reportlab.lib.styles import ParagraphStyle
+from reportlab.lib.enums import TA_LEFT
 
 st.set_page_config(
     page_title="HPV Tarama Paneli",
@@ -21,10 +32,24 @@ st.markdown(
         border-radius: 6px;
         padding: 12px 16px;
     }
+    .tarih-banner {
+        background-color: #EBF5FB;
+        border-left: 5px solid #1B4F72;
+        padding: 10px 16px;
+        border-radius: 4px;
+        margin-bottom: 12px;
+        font-size: 1.02rem;
+        color: #154360;
+    }
     </style>
     """,
     unsafe_allow_html=True,
 )
+
+# PDF için Türkçe uyumlu DejaVu yazı tiplerini kaydet
+FONT_DIR = os.path.join(matplotlib.get_data_path(), "fonts", "ttf")
+pdfmetrics.registerFont(TTFont("DejaVu", os.path.join(FONT_DIR, "DejaVuSans.ttf")))
+pdfmetrics.registerFont(TTFont("DejaVu-Bold", os.path.join(FONT_DIR, "DejaVuSans-Bold.ttf")))
 
 GEREKLI_SUTUNLAR = ["İstem Zamanı", "İptal Zamanı", "Istem Yapan Kurum"]
 
@@ -32,6 +57,16 @@ KATEGORILER = [
     "Aile Hekimliği Birimleri",
     "Göçmen Sağlığı ve Yabancı Uyruklular",
     "Diğer Kurumlar",
+]
+
+ISTANBUL_ILCELERI = [
+    "ADALAR", "ARNAVUTKÖY", "ATAŞEHİR", "AVCILAR", "BAĞCILAR", "BAHÇELİEVLER",
+    "BAKIRKÖY", "BAŞAKŞEHİR", "BAYRAMPAŞA", "BEŞİKTAŞ", "BEYKOZ", "BEYLİKDÜZÜ",
+    "BEYOĞLU", "BÜYÜKÇEKMECE", "ÇATALCA", "ÇEKMEKÖY", "ESENLER", "ESENYURT",
+    "EYÜPSULTAN", "FATİH", "GAZİOSMANPAŞA", "GÜNGÖREN", "KADIKÖY", "KAĞITHANE",
+    "KARTAL", "KÜÇÜKÇEKMECE", "MALTEPE", "PENDİK", "SANCAKTEPE", "SARIYER",
+    "SİLİVRİ", "SULTANBEYLİ", "SULTANGAZİ", "ŞİLE", "ŞİŞLİ", "TUZLA",
+    "ÜMRANİYE", "ÜSKÜDAR", "ZEYTİNBURNU",
 ]
 
 GUN_ISIMLERI = {
@@ -66,6 +101,22 @@ def normalize_tr(metin: str) -> str:
     return str(metin).translate(donusum).upper().strip()
 
 
+ILCE_NORM_MAP = {normalize_tr(ilce): ilce for ilce in ISTANBUL_ILCELERI}
+ILCE_NORM_MAP["EYUP"] = "EYÜPSULTAN"
+SIRALI_ILCE_ANAHTARLARI = sorted(ILCE_NORM_MAP.keys(), key=len, reverse=True)
+
+
+def ilce_bul(kurum_adi: str) -> str:
+    norm = normalize_tr(kurum_adi)
+    parcalar = norm.split()
+    if len(parcalar) >= 2 and parcalar[0] == "ISTANBUL" and parcalar[1] in ILCE_NORM_MAP:
+        return ILCE_NORM_MAP[parcalar[1]]
+    for anahtar in SIRALI_ILCE_ANAHTARLARI:
+        if anahtar in norm:
+            return ILCE_NORM_MAP[anahtar]
+    return "BİLİNMEYEN / DİĞER"
+
+
 def kurum_siniflandir(kurum_adi: str) -> str:
     norm = normalize_tr(kurum_adi)
     if "AILE HEKIMLIGI" in norm:
@@ -73,6 +124,10 @@ def kurum_siniflandir(kurum_adi: str) -> str:
     if "GOCMEN" in norm or "YABANCI UYRUKLU" in norm:
         return "Göçmen Sağlığı ve Yabancı Uyruklular"
     return "Diğer Kurumlar"
+
+
+def fmt_sayi(deger: int | float) -> str:
+    return f"{int(deger):,}".replace(",", ".")
 
 
 @st.cache_data(show_spinner="Excel verisi analiz ediliyor...")
@@ -90,6 +145,7 @@ def excel_isle(dosya_baytlari: bytes) -> tuple[pd.DataFrame, pd.DataFrame]:
     veri["Istem Yapan Kurum"] = (
         veri["Istem Yapan Kurum"].fillna("BİLİNMEYEN KURUM").astype(str).str.strip()
     )
+    veri["Ilce"] = veri["Istem Yapan Kurum"].apply(ilce_bul)
     veri["Kategori"] = veri["Istem Yapan Kurum"].apply(kurum_siniflandir)
     veri["Iptal_Mi"] = veri["İptal Zamanı"].notna()
 
@@ -125,23 +181,69 @@ def excel_isle(dosya_baytlari: bytes) -> tuple[pd.DataFrame, pd.DataFrame]:
     gunluk_ozet["Gun"] = gunluk_ozet["Hafta_Gunu_No"].map(GUN_ISIMLERI)
 
     kurum_aktif = (
-        aktif_df.groupby(["Tarih", "Kategori", "Istem Yapan Kurum"])
+        aktif_df.groupby(["Tarih", "Kategori", "Ilce", "Istem Yapan Kurum"])
         .size()
         .reset_index(name="Aktif_Islem")
     )
     kurum_iptal = (
-        iptal_df.groupby(["Tarih", "Kategori", "Istem Yapan Kurum"])
+        iptal_df.groupby(["Tarih", "Kategori", "Ilce", "Istem Yapan Kurum"])
         .size()
         .reset_index(name="Iptal_Islem")
     )
     kurum_detay = kurum_aktif.merge(
-        kurum_iptal, on=["Tarih", "Kategori", "Istem Yapan Kurum"], how="outer"
+        kurum_iptal, on=["Tarih", "Kategori", "Ilce", "Istem Yapan Kurum"], how="outer"
     ).fillna({"Aktif_Islem": 0, "Iptal_Islem": 0})
     kurum_detay["Aktif_Islem"] = kurum_detay["Aktif_Islem"].astype(int)
     kurum_detay["Iptal_Islem"] = kurum_detay["Iptal_Islem"].astype(int)
     kurum_detay["Hafta_Gunu_No"] = pd.to_datetime(kurum_detay["Tarih"]).dt.weekday
 
     return gunluk_ozet, kurum_detay
+
+
+def ilce_ozet_tablosu_olustur(filtre_k: pd.DataFrame) -> pd.DataFrame:
+    if filtre_k.empty:
+        bos = pd.DataFrame({"İlçe": ISTANBUL_ILCELERI})
+        for kat in KATEGORILER:
+            bos[kat] = 0
+        bos["Toplam Tarama"] = 0
+        bos["İl Payı (%)"] = 0.0
+    else:
+        pivot = (
+            filtre_k.pivot_table(
+                index="Ilce",
+                columns="Kategori",
+                values="Aktif_Islem",
+                aggfunc="sum",
+                fill_value=0,
+            )
+            .reindex(index=ISTANBUL_ILCELERI, fill_value=0)
+        )
+        for kat in KATEGORILER:
+            if kat not in pivot.columns:
+                pivot[kat] = 0
+        pivot = pivot[KATEGORILER]
+        pivot["Toplam Tarama"] = pivot.sum(axis=1)
+        pivot = (
+            pivot.sort_values(by=["Toplam Tarama", "Ilce"], ascending=[False, True])
+            .reset_index()
+            .rename(columns={"Ilce": "İlçe"})
+        )
+        genel_toplam = int(pivot["Toplam Tarama"].sum())
+        pivot["İl Payı (%)"] = (
+            (pivot["Toplam Tarama"] / genel_toplam * 100).round(2) if genel_toplam > 0 else 0.0
+        )
+        bos = pivot
+
+    genel = int(bos["Toplam Tarama"].sum())
+    toplam_satir = {
+        "İlçe": "GENEL TOPLAM",
+        "Aile Hekimliği Birimleri": int(bos["Aile Hekimliği Birimleri"].sum()),
+        "Göçmen Sağlığı ve Yabancı Uyruklular": int(bos["Göçmen Sağlığı ve Yabancı Uyruklular"].sum()),
+        "Diğer Kurumlar": int(bos["Diğer Kurumlar"].sum()),
+        "Toplam Tarama": genel,
+        "İl Payı (%)": 100.0 if genel > 0 else 0.0,
+    }
+    return pd.concat([bos, pd.DataFrame([toplam_satir])], ignore_index=True)
 
 
 def kurum_matrisi_olustur(alt_k: pd.DataFrame, sirali_tarihler: list[str]) -> pd.DataFrame:
@@ -269,15 +371,20 @@ def kesinti_analizi_yap(
     return riskli[kolonlar]
 
 
-def sayfayi_bicimlendir(ws, matris_modu: bool = True):
+def sayfayi_bicimlendir(ws, kapsanan_tarih: str, matris_modu: bool = True, ilk_sutun_genislik: int = 58):
+    # En üste kapsanan tarih bilgi satırı ekle
+    ws.insert_rows(1)
+    ws.cell(row=1, column=1, value=f"HPV Tarama Paneli | Kapsanan Tarih Aralığı: {kapsanan_tarih}")
+    ws.cell(row=1, column=1).font = Font(bold=True, size=10, color="1B4F72")
+
     baslik_dolgu = PatternFill(start_color="1B4F72", end_color="1B4F72", fill_type="solid")
     baslik_font = Font(color="FFFFFF", bold=True, size=10)
     toplam_dolgu = PatternFill(start_color="EAEEF2", end_color="EAEEF2", fill_type="solid")
     kalin_font = Font(bold=True, size=10)
 
-    ws.freeze_panes = "B2"
+    ws.freeze_panes = "B3"
 
-    for cell in ws[1]:
+    for cell in ws[2]:
         cell.fill = baslik_dolgu
         cell.font = baslik_font
         cell.alignment = Alignment(horizontal="center", vertical="center")
@@ -287,51 +394,66 @@ def sayfayi_bicimlendir(ws, matris_modu: bool = True):
 
     if matris_modu:
         if max_col > 1:
-            for row_idx in range(2, max_row + 1):
+            for row_idx in range(3, max_row + 1):
                 cell = ws.cell(row=row_idx, column=max_col)
                 cell.font = kalin_font
                 cell.fill = toplam_dolgu
 
-        if max_row > 2:
+        if max_row > 3:
             for col_idx in range(1, max_col + 1):
                 cell = ws.cell(row=max_row, column=col_idx)
                 cell.font = kalin_font
                 cell.fill = toplam_dolgu
 
-        ws.column_dimensions["A"].width = 58
+        ws.column_dimensions["A"].width = ilk_sutun_genislik
         for col_idx in range(2, max_col + 1):
-            ws.column_dimensions[get_column_letter(col_idx)].width = 13
+            ws.column_dimensions[get_column_letter(col_idx)].width = 14
     else:
         for col_idx in range(1, max_col + 1):
             col_letter = get_column_letter(col_idx)
             max_len = max(
                 len(str(ws.cell(row=r, column=col_idx).value or ""))
-                for r in range(1, max_row + 1)
+                for r in range(2, max_row + 1)
             )
             ws.column_dimensions[col_letter].width = min(max(max_len + 4, 14), 60)
 
 
+def ilce_excel_olustur(ilce_df: pd.DataFrame, kapsanan_tarih: str) -> bytes:
+    buffer = io.BytesIO()
+    with pd.ExcelWriter(buffer, engine="openpyxl") as writer:
+        ilce_df.to_excel(writer, sheet_name="Ilce_Bazli_Toplamlar", index=False)
+        sayfayi_bicimlendir(
+            writer.sheets["Ilce_Bazli_Toplamlar"],
+            kapsanan_tarih=kapsanan_tarih,
+            matris_modu=True,
+            ilk_sutun_genislik=24,
+        )
+    return buffer.getvalue()
+
+
 def tek_sekme_excel_olustur(
-    matris_df: pd.DataFrame, uyari_df: pd.DataFrame, sayfa_adi: str
+    matris_df: pd.DataFrame, uyari_df: pd.DataFrame, sayfa_adi: str, kapsanan_tarih: str
 ) -> bytes:
     buffer = io.BytesIO()
     with pd.ExcelWriter(buffer, engine="openpyxl") as writer:
         ana_sayfa = sayfa_adi[:31]
         matris_df.to_excel(writer, sheet_name=ana_sayfa, index=False)
-        sayfayi_bicimlendir(writer.sheets[ana_sayfa], matris_modu=True)
+        sayfayi_bicimlendir(writer.sheets[ana_sayfa], kapsanan_tarih=kapsanan_tarih, matris_modu=True)
 
         uyari_df.to_excel(writer, sheet_name="Kesinti_Uyarilari", index=False)
-        sayfayi_bicimlendir(writer.sheets["Kesinti_Uyarilari"], matris_modu=False)
+        sayfayi_bicimlendir(writer.sheets["Kesinti_Uyarilari"], kapsanan_tarih=kapsanan_tarih, matris_modu=False)
     return buffer.getvalue()
 
 
 def tum_rapor_excel_olustur(
     filtre_g: pd.DataFrame,
     filtre_k: pd.DataFrame,
+    ilce_df: pd.DataFrame,
     is_gunleri: list[str],
     min_islem: int,
     ardisik_esik: int,
     oran_esik: int,
+    kapsanan_tarih: str,
 ) -> bytes:
     sirali_tarihler = sorted(filtre_g["Tarih"].unique())
     buffer = io.BytesIO()
@@ -345,17 +467,28 @@ def tum_rapor_excel_olustur(
     tum_uyarilar = []
 
     with pd.ExcelWriter(buffer, engine="openpyxl") as writer:
+        # 1. Sayfa: İlçe Bazlı Toplamlar
+        ilce_df.to_excel(writer, sheet_name="Ilce_Bazli_Toplamlar", index=False)
+        sayfayi_bicimlendir(
+            writer.sheets["Ilce_Bazli_Toplamlar"],
+            kapsanan_tarih=kapsanan_tarih,
+            matris_modu=True,
+            ilk_sutun_genislik=24,
+        )
+
+        # 2-4. Sayfalar: Kategori Bazlı Kurum x Gün Matrisleri
         for kat, sayfa_adi in kisa_adlar.items():
             alt_k = filtre_k[filtre_k["Kategori"] == kat]
             matris_df = kurum_matrisi_olustur(alt_k, sirali_tarihler)
             matris_df.to_excel(writer, sheet_name=sayfa_adi, index=False)
-            sayfayi_bicimlendir(writer.sheets[sayfa_adi], matris_modu=True)
+            sayfayi_bicimlendir(writer.sheets[sayfa_adi], kapsanan_tarih=kapsanan_tarih, matris_modu=True)
 
             u_df = kesinti_analizi_yap(alt_k, is_gunleri, min_islem, ardisik_esik, oran_esik)
             if not u_df.empty:
                 u_df.insert(0, "Kurum Grubu", kat)
                 tum_uyarilar.append(u_df)
 
+        # 5. Sayfa: Kesinti Uyarıları
         if tum_uyarilar:
             birlesik_uyari = pd.concat(tum_uyarilar, ignore_index=True)
         else:
@@ -374,9 +507,278 @@ def tum_rapor_excel_olustur(
             )
 
         birlesik_uyari.to_excel(writer, sheet_name="Kesinti_Uyarilari", index=False)
-        sayfayi_bicimlendir(writer.sheets["Kesinti_Uyarilari"], matris_modu=False)
+        sayfayi_bicimlendir(writer.sheets["Kesinti_Uyarilari"], kapsanan_tarih=kapsanan_tarih, matris_modu=False)
 
     return buffer.getvalue()
+
+
+def ilce_pdf_olustur(ilce_df: pd.DataFrame, kapsanan_tarih: str) -> bytes:
+    buf = io.BytesIO()
+    doc = SimpleDocTemplate(
+        buf,
+        pagesize=A4,
+        leftMargin=11 * mm,
+        rightMargin=11 * mm,
+        topMargin=8 * mm,
+        bottomMargin=8 * mm,
+    )
+    story = []
+
+    baslik_stil = ParagraphStyle(
+        "BaslikTR",
+        fontName="DejaVu-Bold",
+        fontSize=12.5,
+        leading=15,
+        textColor=colors.HexColor("#1B4F72"),
+        alignment=TA_LEFT,
+    )
+    tarih_stil = ParagraphStyle(
+        "TarihTR",
+        fontName="DejaVu-Bold",
+        fontSize=9.2,
+        leading=12,
+        textColor=colors.HexColor("#0F3D5E"),
+        alignment=TA_LEFT,
+    )
+    alt_stil = ParagraphStyle(
+        "AltTR",
+        fontName="DejaVu",
+        fontSize=8,
+        leading=10,
+        textColor=colors.HexColor("#566573"),
+        alignment=TA_LEFT,
+    )
+
+    story.append(Paragraph("HPV TARAMA PANELİ — İLÇE BAZLI TOPLAM TARAMA RAPORU", baslik_stil))
+    story.append(Spacer(1, 1.5 * mm))
+    story.append(Paragraph(f"Kapsanan Tarih Aralığı: {kapsanan_tarih}", tarih_stil))
+    story.append(Paragraph(f"Rapor Oluşturma Tarihi: {datetime.now().strftime('%d.%m.%Y %H:%M')}", alt_stil))
+    story.append(Spacer(1, 2.5 * mm))
+
+    son_satir = ilce_df.iloc[-1]
+    kpi_veri = [
+        ["Toplam Aktif Tarama", "Aile Hekimliği Birimleri", "Göçmen Sağlığı ve Yabancı", "Diğer Kurumlar"],
+        [
+            fmt_sayi(son_satir["Toplam Tarama"]),
+            fmt_sayi(son_satir["Aile Hekimliği Birimleri"]),
+            fmt_sayi(son_satir["Göçmen Sağlığı ve Yabancı Uyruklular"]),
+            fmt_sayi(son_satir["Diğer Kurumlar"]),
+        ],
+    ]
+    kpi_tablo = Table(kpi_veri, colWidths=[47 * mm] * 4)
+    kpi_tablo.setStyle(
+        TableStyle(
+            [
+                ("FONTNAME", (0, 0), (-1, 0), "DejaVu"),
+                ("FONTSIZE", (0, 0), (-1, 0), 7.2),
+                ("TEXTCOLOR", (0, 0), (-1, 0), colors.HexColor("#566573")),
+                ("FONTNAME", (0, 1), (-1, 1), "DejaVu-Bold"),
+                ("FONTSIZE", (0, 1), (-1, 1), 10.5),
+                ("TEXTCOLOR", (0, 1), (-1, 1), colors.HexColor("#1B4F72")),
+                ("BACKGROUND", (0, 0), (-1, -1), colors.HexColor("#F8F9FA")),
+                ("BOX", (0, 0), (-1, -1), 0.6, colors.HexColor("#D5D8DC")),
+                ("INNERGRID", (0, 0), (-1, -1), 0.5, colors.HexColor("#E5E7EB")),
+                ("ALIGN", (0, 0), (-1, -1), "CENTER"),
+                ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+                ("TOPPADDING", (0, 0), (-1, -1), 3),
+                ("BOTTOMPADDING", (0, 0), (-1, -1), 3),
+            ]
+        )
+    )
+    story.append(kpi_tablo)
+    story.append(Spacer(1, 2.5 * mm))
+
+    basliklar = [
+        "Sıra",
+        "İlçe",
+        "Aile Hekimliği\nBirimleri",
+        "Göçmen Sağlığı ve\nYabancı Uyruklular",
+        "Diğer\nKurumlar",
+        "Toplam\nTarama",
+        "İl Payı\n(%)",
+    ]
+    satirlar = [basliklar]
+    for idx, row in ilce_df.iterrows():
+        toplam_mi = row["İlçe"] == "GENEL TOPLAM"
+        satirlar.append(
+            [
+                "" if toplam_mi else str(idx + 1),
+                str(row["İlçe"]),
+                fmt_sayi(row["Aile Hekimliği Birimleri"]),
+                fmt_sayi(row["Göçmen Sağlığı ve Yabancı Uyruklular"]),
+                fmt_sayi(row["Diğer Kurumlar"]),
+                fmt_sayi(row["Toplam Tarama"]),
+                f"%{row['İl Payı (%)']:.2f}".replace(".", ","),
+            ]
+        )
+
+    sutun_genislikleri = [11 * mm, 42 * mm, 29 * mm, 34 * mm, 25 * mm, 26 * mm, 21 * mm]
+    tablo = Table(satirlar, colWidths=sutun_genislikleri, repeatRows=1)
+    tablo.setStyle(
+        TableStyle(
+            [
+                ("FONTNAME", (0, 0), (-1, 0), "DejaVu-Bold"),
+                ("FONTSIZE", (0, 0), (-1, 0), 7.2),
+                ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#1B4F72")),
+                ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
+                ("ALIGN", (0, 0), (-1, 0), "CENTER"),
+                ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+                ("FONTNAME", (0, 1), (-1, -2), "DejaVu"),
+                ("FONTSIZE", (0, 1), (-1, -2), 7.0),
+                ("ALIGN", (0, 1), (0, -1), "CENTER"),
+                ("ALIGN", (1, 1), (1, -1), "LEFT"),
+                ("ALIGN", (2, 1), (-1, -1), "RIGHT"),
+                ("GRID", (0, 0), (-1, -1), 0.4, colors.HexColor("#D5D8DC")),
+                ("ROWBACKGROUNDS", (0, 1), (-1, -2), [colors.white, colors.HexColor("#F8FAFC")]),
+                ("FONTNAME", (0, -1), (-1, -1), "DejaVu-Bold"),
+                ("FONTSIZE", (0, -1), (-1, -1), 7.5),
+                ("BACKGROUND", (0, -1), (-1, -1), colors.HexColor("#EAEEF2")),
+                ("TOPPADDING", (0, 0), (-1, -1), 1.5),
+                ("BOTTOMPADDING", (0, 0), (-1, -1), 1.5),
+                ("LEFTPADDING", (0, 0), (-1, -1), 4),
+                ("RIGHTPADDING", (0, 0), (-1, -1), 4),
+            ]
+        )
+    )
+    story.append(tablo)
+
+    doc.build(story)
+    return buf.getvalue()
+
+
+def kategori_pdf_olustur(
+    kategori_adi: str,
+    kat_g: pd.DataFrame,
+    kat_k: pd.DataFrame,
+    kapsanan_tarih: str,
+) -> bytes:
+    buf = io.BytesIO()
+    doc = SimpleDocTemplate(
+        buf,
+        pagesize=A4,
+        leftMargin=12 * mm,
+        rightMargin=12 * mm,
+        topMargin=10 * mm,
+        bottomMargin=10 * mm,
+    )
+    story = []
+
+    baslik_stil = ParagraphStyle(
+        "KatBaslikTR",
+        fontName="DejaVu-Bold",
+        fontSize=12.5,
+        leading=15,
+        textColor=colors.HexColor("#1B4F72"),
+        alignment=TA_LEFT,
+    )
+    tarih_stil = ParagraphStyle(
+        "KatTarihTR",
+        fontName="DejaVu-Bold",
+        fontSize=9.2,
+        leading=12,
+        textColor=colors.HexColor("#0F3D5E"),
+        alignment=TA_LEFT,
+    )
+    alt_stil = ParagraphStyle(
+        "KatAltTR",
+        fontName="DejaVu",
+        fontSize=8,
+        leading=10,
+        textColor=colors.HexColor("#566573"),
+        alignment=TA_LEFT,
+    )
+
+    story.append(Paragraph(f"HPV TARAMA PANELİ — {kategori_adi.upper()}", baslik_stil))
+    story.append(Spacer(1, 1.5 * mm))
+    story.append(Paragraph(f"Kapsanan Tarih Aralığı: {kapsanan_tarih}", tarih_stil))
+    story.append(Paragraph(f"Rapor Oluşturma Tarihi: {datetime.now().strftime('%d.%m.%Y %H:%M')}", alt_stil))
+    story.append(Spacer(1, 3 * mm))
+
+    toplam_islem = int(kat_g["Aktif_Islem"].sum())
+    gun_sayisi = len(kat_g)
+    gunluk_ort = round(toplam_islem / gun_sayisi, 1) if gun_sayisi > 0 else 0.0
+    aktif_birim = kat_k["Istem Yapan Kurum"].nunique() if not kat_k.empty else 0
+
+    kpi_veri = [
+        ["Toplam Aktif Tarama", "Günlük Ortalama", "Raporlanan Gün", "Aktif Birim / Kurum"],
+        [
+            fmt_sayi(toplam_islem),
+            f"{gunluk_ort:,.1f}".replace(",", "."),
+            str(gun_sayisi),
+            fmt_sayi(aktif_birim),
+        ],
+    ]
+    kpi_tablo = Table(kpi_veri, colWidths=[46.5 * mm] * 4)
+    kpi_tablo.setStyle(
+        TableStyle(
+            [
+                ("FONTNAME", (0, 0), (-1, 0), "DejaVu"),
+                ("FONTSIZE", (0, 0), (-1, 0), 7.5),
+                ("TEXTCOLOR", (0, 0), (-1, 0), colors.HexColor("#566573")),
+                ("FONTNAME", (0, 1), (-1, 1), "DejaVu-Bold"),
+                ("FONTSIZE", (0, 1), (-1, 1), 10.5),
+                ("TEXTCOLOR", (0, 1), (-1, 1), colors.HexColor("#1B4F72")),
+                ("BACKGROUND", (0, 0), (-1, -1), colors.HexColor("#F8F9FA")),
+                ("BOX", (0, 0), (-1, -1), 0.6, colors.HexColor("#D5D8DC")),
+                ("INNERGRID", (0, 0), (-1, -1), 0.5, colors.HexColor("#E5E7EB")),
+                ("ALIGN", (0, 0), (-1, -1), "CENTER"),
+                ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+                ("TOPPADDING", (0, 0), (-1, -1), 4),
+                ("BOTTOMPADDING", (0, 0), (-1, -1), 4),
+            ]
+        )
+    )
+    story.append(kpi_tablo)
+    story.append(Spacer(1, 4 * mm))
+
+    # Günlük Döküm Tablosu
+    gunluk_satirlar = [["Tarih", "Gün", "Aktif Tarama", "İptal", "Günlük Pay (%)"]]
+    for _, r in kat_g.iterrows():
+        gunluk_satirlar.append(
+            [
+                pd.to_datetime(r["Tarih"]).strftime("%d.%m.%Y"),
+                str(r["Gun"]),
+                fmt_sayi(r["Aktif_Islem"]),
+                fmt_sayi(r["Iptal_Islem"]),
+                f"%{r['Genel_Pay_%']:.1f}".replace(".", ","),
+            ]
+        )
+    gunluk_satirlar.append(
+        [
+            "TOPLAM",
+            "",
+            fmt_sayi(toplam_islem),
+            fmt_sayi(kat_g["Iptal_Islem"].sum()),
+            "",
+        ]
+    )
+
+    g_tablo = Table(gunluk_satirlar, colWidths=[34 * mm, 34 * mm, 40 * mm, 32 * mm, 46 * mm], repeatRows=1)
+    g_tablo.setStyle(
+        TableStyle(
+            [
+                ("FONTNAME", (0, 0), (-1, 0), "DejaVu-Bold"),
+                ("FONTSIZE", (0, 0), (-1, 0), 7.8),
+                ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#1B4F72")),
+                ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
+                ("ALIGN", (0, 0), (-1, 0), "CENTER"),
+                ("FONTNAME", (0, 1), (-1, -2), "DejaVu"),
+                ("FONTSIZE", (0, 1), (-1, -2), 7.5),
+                ("ALIGN", (0, 1), (1, -1), "CENTER"),
+                ("ALIGN", (2, 1), (-1, -1), "RIGHT"),
+                ("GRID", (0, 0), (-1, -1), 0.4, colors.HexColor("#D5D8DC")),
+                ("ROWBACKGROUNDS", (0, 1), (-1, -2), [colors.white, colors.HexColor("#F8FAFC")]),
+                ("FONTNAME", (0, -1), (-1, -1), "DejaVu-Bold"),
+                ("BACKGROUND", (0, -1), (-1, -1), colors.HexColor("#EAEEF2")),
+                ("TOPPADDING", (0, 0), (-1, -1), 2.5),
+                ("BOTTOMPADDING", (0, 0), (-1, -1), 2.5),
+            ]
+        )
+    )
+    story.append(g_tablo)
+
+    doc.build(story)
+    return buf.getvalue()
 
 
 def kategori_raporu_ciz(
@@ -387,6 +789,7 @@ def kategori_raporu_ciz(
     min_islem: int,
     ardisik_esik: int,
     oran_esik: int,
+    kapsanan_tarih: str,
     renk: str,
 ):
     kat_g = filtre_g[filtre_g["Kategori"] == kategori_adi].copy().sort_values("Tarih")
@@ -417,17 +820,17 @@ def kategori_raporu_ciz(
 
     # KPI Kartları
     c1, c2, c3, c4 = st.columns(4)
-    c1.metric("Toplam Aktif İşlem", f"{toplam_islem:,}".replace(",", "."))
+    c1.metric("Toplam Aktif İşlem", fmt_sayi(toplam_islem))
     c2.metric("Günlük Ortalama", f"{gunluk_ort:,.1f}".replace(",", "."))
     c3.metric("En Yoğun Gün", en_yogun_metin)
-    c4.metric("İşlem Yapan Birim / Kurum", f"{aktif_kurum_sayisi:,}".replace(",", "."))
+    c4.metric("İşlem Yapan Birim / Kurum", fmt_sayi(aktif_kurum_sayisi))
 
     if toplam_iptal > 0:
         st.caption(
             f"Seçili aralıkta bu grupta {toplam_iptal} adet iptal edilmiş kayıt aktif toplama dahil edilmemiştir."
         )
 
-    # --- KESİNTİ / SIFIR İŞLEM UYARI KUTUSU ---
+    # Kesinti / Sıfır İşlem Uyarı Kutusu
     uyari_df = kesinti_analizi_yap(kat_k, is_gunleri, min_islem, ardisik_esik, oran_esik)
 
     if not is_gunleri:
@@ -483,14 +886,91 @@ def kategori_raporu_ciz(
         st.dataframe(matris_df, use_container_width=True, hide_index=True, height=430)
 
     kisa_baslik = normalize_tr(kategori_adi).replace(" ", "_")
-    dosya_adi = f"HPV_Tarama_{kisa_baslik}_Rapor.xlsx"
-    st.download_button(
-        label="Bu Sekmenin Raporunu ve Uyarı Listesini Excel İndir (.xlsx)",
-        data=tek_sekme_excel_olustur(matris_df, uyari_df, kisa_baslik),
-        file_name=dosya_adi,
-        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-        key=f"dl_{dosya_adi}",
+    b1, b2 = st.columns(2)
+    with b1:
+        st.download_button(
+            label="Bu Sekmenin Raporunu Excel İndir (.xlsx)",
+            data=tek_sekme_excel_olustur(matris_df, uyari_df, kisa_baslik, kapsanan_tarih),
+            file_name=f"HPV_Tarama_{kisa_baslik}_Rapor.xlsx",
+            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            key=f"dl_xlsx_{kisa_baslik}",
+            use_container_width=True,
+        )
+    with b2:
+        st.download_button(
+            label="Bu Sekmenin Raporunu PDF İndir (.pdf)",
+            data=kategori_pdf_olustur(kategori_adi, kat_g, kat_k, kapsanan_tarih),
+            file_name=f"HPV_Tarama_{kisa_baslik}_Rapor.pdf",
+            mime="application/pdf",
+            key=f"dl_pdf_{kisa_baslik}",
+            use_container_width=True,
+        )
+
+
+def ilce_raporu_ciz(ilce_df: pd.DataFrame, kapsanan_tarih: str):
+    ilceler_sadece = ilce_df[ilce_df["İlçe"] != "GENEL TOPLAM"].copy()
+    genel_toplam = int(ilceler_sadece["Toplam Tarama"].sum())
+    aktif_ilce_sayisi = int((ilceler_sadece["Toplam Tarama"] > 0).sum())
+    ilce_ort = round(genel_toplam / 39, 1)
+
+    if genel_toplam > 0:
+        lider_satir = ilceler_sadece.iloc[0]
+        lider_metin = f"{lider_satir['İlçe']} ({fmt_sayi(lider_satir['Toplam Tarama'])})"
+    else:
+        lider_metin = "-"
+
+    k1, k2, k3, k4 = st.columns(4)
+    k1.metric("İl Genel Toplam Tarama", fmt_sayi(genel_toplam))
+    k2.metric("En Yüksek Tarama Yapan İlçe", lider_metin)
+    k3.metric("İlçe Başına Ortalama (39 İlçe)", f"{ilce_ort:,.1f}".replace(",", "."))
+    k4.metric("Tarama Yapılan İlçe Sayısı", f"{aktif_ilce_sayisi} / 39")
+
+    fig = px.bar(
+        ilceler_sadece,
+        x="İlçe",
+        y="Toplam Tarama",
+        text="Toplam Tarama",
+        title="İlçe Bazlı Toplam HPV Tarama Sayıları (39 İlçe)",
+        labels={"İlçe": "İlçe", "Toplam Tarama": "Toplam Tarama Sayısı"},
+        hover_data={
+            "Aile Hekimliği Birimleri": True,
+            "Göçmen Sağlığı ve Yabancı Uyruklular": True,
+            "Diğer Kurumlar": True,
+            "İl Payı (%)": True,
+        },
     )
+    fig.update_traces(marker_color="#1B4F72", textposition="outside")
+    fig.update_layout(
+        xaxis_tickangle=-45,
+        height=420,
+        margin=dict(t=50, b=60, l=20, r=20),
+        plot_bgcolor="white",
+        yaxis=dict(gridcolor="#E5E7EB"),
+    )
+    st.plotly_chart(fig, use_container_width=True)
+
+    st.subheader("İlçe Bazlı Toplam Tarama Tablosu")
+    st.dataframe(ilce_df, use_container_width=True, hide_index=True, height=520)
+
+    b1, b2 = st.columns(2)
+    with b1:
+        st.download_button(
+            label="İlçe Bazlı Raporu Excel İndir (.xlsx)",
+            data=ilce_excel_olustur(ilce_df, kapsanan_tarih),
+            file_name="HPV_Tarama_Ilce_Bazli_Toplamlar.xlsx",
+            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            key="dl_ilce_xlsx",
+            use_container_width=True,
+        )
+    with b2:
+        st.download_button(
+            label="İlçe Bazlı Raporu PDF İndir (.pdf)",
+            data=ilce_pdf_olustur(ilce_df, kapsanan_tarih),
+            file_name="HPV_Tarama_Ilce_Bazli_Toplamlar.pdf",
+            mime="application/pdf",
+            key="dl_ilce_pdf",
+            use_container_width=True,
+        )
 
 
 # --- ANA ARAYÜZ ---
@@ -510,11 +990,13 @@ else:
         st.error(f"Dosya okunurken hata oluştu: {hata}")
         st.stop()
 
-    # Üst Filtre ve Toplu İndirme Çubuğu
     tarihler = pd.to_datetime(gunluk_veri["Tarih"])
     min_t, max_t = tarihler.min().date(), tarihler.max().date()
 
-    f1, f2, f3 = st.columns([2, 1.5, 1.5])
+    # Üst Tarih ve İndirme Alanı Yer Tutucusu (En başta kapsanan tarih gösterimi için)
+    ust_tarih_alani = st.empty()
+
+    f1, f2, f3, f4 = st.columns([1.8, 1.3, 1.2, 1.2])
     with f1:
         secilen_aralik = st.date_input(
             "Tarih Aralığı",
@@ -529,7 +1011,11 @@ else:
     with f3:
         st.write("")
         st.write("")
-        toplu_indir_alani = st.empty()
+        toplu_excel_alani = st.empty()
+    with f4:
+        st.write("")
+        st.write("")
+        toplu_pdf_alani = st.empty()
 
     # Kesinti Eşik Ayarları Çubuğu
     with st.expander("Kesinti / Sıfır İşlem Uyarı Eşik Ayarları", expanded=False):
@@ -579,37 +1065,68 @@ else:
         filtre_g = filtre_g[filtre_g["Hafta_Gunu_No"] < 5]
         filtre_k = filtre_k[filtre_k["Hafta_Gunu_No"] < 5]
 
+    # Kapsanan Tarih Metnini Hesapla ve En Başta Göster
+    aktif_tarih_listesi = sorted(filtre_g["Tarih"].unique())
+    if aktif_tarih_listesi:
+        bas_tr = pd.to_datetime(aktif_tarih_listesi[0]).strftime("%d.%m.%Y")
+        bit_tr = pd.to_datetime(aktif_tarih_listesi[-1]).strftime("%d.%m.%Y")
+        toplam_gun_sayisi = len(aktif_tarih_listesi)
+        is_gunu_sayisi = sum(1 for t in aktif_tarih_listesi if pd.to_datetime(t).weekday() < 5)
+        kapsanan_tarih_metni = f"{bas_tr} – {bit_tr} ({toplam_gun_sayisi} Gün / {is_gunu_sayisi} İş Günü)"
+    else:
+        kapsanan_tarih_metni = f"{min_t.strftime('%d.%m.%Y')} – {max_t.strftime('%d.%m.%Y')}"
+
+    ust_tarih_alani.markdown(
+        f'<div class="tarih-banner"><strong>Kapsanan Tarih Aralığı:</strong> {kapsanan_tarih_metni}</div>',
+        unsafe_allow_html=True,
+    )
+
     # Kesinti analizi için iş günleri listesi
     analiz_is_gunleri = [
-        t for t in sorted(filtre_g["Tarih"].unique()) if pd.to_datetime(t).weekday() < 5
+        t for t in aktif_tarih_listesi if pd.to_datetime(t).weekday() < 5
     ]
     if son_gun_haric and len(analiz_is_gunleri) > 1:
         analiz_is_gunleri = analiz_is_gunleri[:-1]
 
-    with toplu_indir_alani:
+    # İlçe Bazlı Özet Tablosunu Hazırla
+    ilce_ozet_df = ilce_ozet_tablosu_olustur(filtre_k)
+
+    with toplu_excel_alani:
         st.download_button(
-            label="Tüm Raporları Tek Excel İndir (.xlsx)",
+            label="Tüm Raporları Excel İndir (.xlsx)",
             data=tum_rapor_excel_olustur(
                 filtre_g,
                 filtre_k,
+                ilce_ozet_df,
                 analiz_is_gunleri,
                 int(min_islem_esik),
                 int(ardisik_gun_esik),
                 int(sifir_oran_esik),
+                kapsanan_tarih_metni,
             ),
-            file_name="HPV_Tarama_Tum_Birimler_Rapor.xlsx",
+            file_name="HPV_Tarama_Tum_Raporlar.xlsx",
             mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            use_container_width=True,
+        )
+
+    with toplu_pdf_alani:
+        st.download_button(
+            label="İlçe Raporunu PDF İndir (.pdf)",
+            data=ilce_pdf_olustur(ilce_ozet_df, kapsanan_tarih_metni),
+            file_name="HPV_Tarama_Ilce_Bazli_Rapor.pdf",
+            mime="application/pdf",
             use_container_width=True,
         )
 
     st.divider()
 
-    # --- 3 RAPOR SEKMESİ ---
-    sekme1, sekme2, sekme3 = st.tabs(
+    # --- 4 RAPOR SEKMESİ ---
+    sekme1, sekme2, sekme3, sekme4 = st.tabs(
         [
             "1. Aile Hekimliği Birimleri",
             "2. Göçmen Sağlığı ve Yabancı Uyruklular",
             "3. Diğer Kurumlar",
+            "4. İlçe Bazlı Toplamlar",
         ]
     )
 
@@ -622,6 +1139,7 @@ else:
             int(min_islem_esik),
             int(ardisik_gun_esik),
             int(sifir_oran_esik),
+            kapsanan_tarih_metni,
             renk="#1B4F72",
         )
 
@@ -634,6 +1152,7 @@ else:
             int(min_islem_esik),
             int(ardisik_gun_esik),
             int(sifir_oran_esik),
+            kapsanan_tarih_metni,
             renk="#117864",
         )
 
@@ -646,5 +1165,9 @@ else:
             int(min_islem_esik),
             int(ardisik_gun_esik),
             int(sifir_oran_esik),
+            kapsanan_tarih_metni,
             renk="#2874A6",
         )
+
+    with sekme4:
+        ilce_raporu_ciz(ilce_ozet_df, kapsanan_tarih_metni)
